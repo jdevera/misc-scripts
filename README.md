@@ -53,6 +53,8 @@ cog.out(res.stdout)
 
 - **stripcolor** - Remove ANSI color/escape codes from files or stdin
 
+- **op-ssh-key-import** - Back up an existing SSH key in a 1Password Secure Note
+
 - **git-foldiff** - Browse a git diff in vim with one fold per file
 
 - **xf** - Extract any compressed file based on its extension

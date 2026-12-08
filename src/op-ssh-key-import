@@ -1,0 +1,864 @@
+#!/usr/bin/env -S uv --quiet run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+# BRIEF: Back up an existing SSH key in a 1Password Secure Note
+# DESC: Use the short hostname and current user by default; leave the source key unchanged.
+# USAGE: op-ssh-key-import ~/.ssh/id_ecdsa [--host HOST] [--user USER] [--check | --force]
+# DEPS: uv, op (1Password CLI), ssh-keygen
+"""Back up an existing SSH key in a 1Password Secure Note."""
+
+import argparse
+import base64
+import errno
+import getpass
+import hashlib
+import json
+import os
+import re
+import resource
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import warnings
+from contextlib import contextmanager
+from pathlib import Path
+
+SCRIPT_NAME = "op-ssh-key-import"
+OP_OPERATIONS = {
+    ("vault", "get"): "vault lookup",
+    ("item", "list"): "item listing",
+    ("item", "create"): "item creation",
+    ("item", "edit"): "item update",
+    ("item", "get"): "item retrieval",
+}
+
+
+class ImportFailure(Exception):
+    """An error message that is safe to show without secret command output."""
+
+
+class ImportCancelled(ImportFailure):
+    """An interruption with the last known destination status."""
+
+
+class SaveProgress:
+    cancellation_detail = "No item was created or updated in 1Password."
+
+
+class ImportArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("Invalid arguments. Run with --help for usage.")
+
+
+class KeyRejected(ImportFailure):
+    """A normal OpenSSH key rejection, distinct from launch or transport failures."""
+
+    def __init__(self, message, *, invalid_format=False):
+        super().__init__(message)
+        self.invalid_format = invalid_format
+
+
+def failure_detail(error):
+    if isinstance(error, ImportFailure):
+        return str(error)
+    return f"Unexpected {type(error).__name__}; exception details were withheld."
+
+
+@contextmanager
+def error_step(name):
+    try:
+        yield
+    except ImportFailure:
+        raise
+    except OSError as error:
+        code = errno.errorcode.get(error.errno, "unknown")
+        raise ImportFailure(
+            f"{name} failed (OS error {code}); check file, directory, and executable permissions and available temporary storage."
+        ) from None
+    except Exception as error:
+        raise ImportFailure(f"{name}: {failure_detail(error)}") from None
+
+
+@error_step("Locating ssh-keygen")
+def find_openssh(override=None):
+    candidate = str(Path(override).expanduser()) if override else "ssh-keygen"
+    found = shutil.which(candidate)
+    if not found:
+        raise ImportFailure(
+            "An executable ssh-keygen is required; check PATH or the --ssh-keygen override and its execute permission."
+        )
+    return Path(found).resolve()
+
+
+def secret_prompt(prompt):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass(prompt)
+    except (getpass.GetPassWarning, EOFError):
+        raise ImportFailure(
+            "A terminal is required to read the passphrase without echoing it."
+        ) from None
+    if any(character in value for character in "\r\n\0") or len(value.encode()) > 1023:
+        raise ImportFailure(
+            "Passphrases must be a single line of at most 1023 bytes without NUL characters."
+        )
+    return value
+
+
+@error_step("Validating OpenSSH public-key output")
+def public_identity(output):
+    fields = output.split()
+    if len(fields) < 2:
+        raise ImportFailure("OpenSSH did not return a valid public key.")
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+        algorithm = fields[0].decode("ascii")
+        public = b" ".join(fields[:2])
+        public.decode("ascii")
+    except (ValueError, UnicodeError):
+        raise ImportFailure(
+            "OpenSSH returned malformed public-key output; check the selected ssh-keygen executable."
+        ) from None
+    if not blob:
+        raise ImportFailure("OpenSSH returned an empty public-key blob.")
+    digest = hashlib.sha256(blob).digest()
+    fingerprint = "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+    return public, algorithm, fingerprint
+
+
+@error_step("OpenSSH FIFO setup, transfer, or cleanup")
+def keygen_in_memory(
+    keygen,
+    contents,
+    arguments,
+    *,
+    passphrase="",
+    reads=1,
+    rewrite=False,
+    timeout=30,
+    step="OpenSSH key processing",
+):
+    """Give ssh-keygen a file-shaped pipe, including its optional in-place rewrite."""
+    with tempfile.TemporaryDirectory(prefix="op-ssh-key-import-") as directory:
+        fifo = Path(directory) / "key"
+        os.mkfifo(fifo, 0o600)
+        environment = os.environ.copy()
+        environment.update(SSH_ASKPASS_REQUIRE="never", LC_ALL="C")
+        try:
+            process = subprocess.Popen(
+                [str(keygen), *arguments, "-f", str(fifo)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=environment,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            raise ImportFailure(
+                f"{step}: ssh-keygen could not be launched; the executable or its interpreter is missing. Check PATH or --ssh-keygen."
+            ) from None
+        except OSError as error:
+            code = errno.errorcode.get(error.errno, "unknown")
+            raise ImportFailure(
+                f"{step}: ssh-keygen could not be launched (OS error {code}); check execute permissions and OS compatibility."
+            ) from None
+        stop = threading.Event()
+        received = bytearray()
+        failures = []
+
+        def exchange():
+            try:
+                for _ in range(reads):
+                    while not stop.is_set():
+                        try:
+                            descriptor = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as error:
+                            if error.errno != errno.ENXIO:
+                                raise
+                            if process.poll() is not None:
+                                return
+                            stop.wait(0.01)
+                    else:
+                        return
+                    with os.fdopen(descriptor, "wb") as writer:
+                        # Give the next open a different FIFO inode, so reads cannot overlap.
+                        fifo.unlink()
+                        os.mkfifo(fifo, 0o600)
+                        os.set_blocking(writer.fileno(), True)
+                        writer.write(contents)
+                if not rewrite:
+                    return
+                descriptor = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(descriptor, "rb", buffering=0) as reader:
+                    while not stop.is_set():
+                        chunk = reader.read(65536)
+                        if chunk:
+                            received.extend(chunk)
+                            if len(received) > 65536:
+                                raise ImportFailure(
+                                    "Key output exceeds the supported size."
+                                )
+                        elif chunk == b"" and (received or process.poll() is not None):
+                            return
+                        else:
+                            stop.wait(0.01)
+            except Exception as error:
+                failures.append(failure_detail(error))
+
+        worker = threading.Thread(target=exchange, daemon=True)
+        try:
+            worker.start()
+            try:
+                stdout, stderr = process.communicate(
+                    (passphrase + "\n").encode(), timeout=timeout
+                )
+            except subprocess.TimeoutExpired:
+                raise ImportFailure(
+                    f"{step}: ssh-keygen timed out after {timeout:g} seconds; check the selected executable and the key's passphrase-KDF cost."
+                ) from None
+            worker.join(timeout=1)
+            if process.returncode < 0:
+                raise ImportFailure(
+                    f"{step}: ssh-keygen was terminated by signal {-process.returncode}."
+                )
+            if process.returncode:
+                invalid_format = b"invalid format" in stderr
+                reason = (
+                    "invalid, unsupported, or damaged private-key format; supply the private-key file, not its .pub file"
+                    if invalid_format
+                    else "check the passphrase, private-key format, and selected OpenSSH build's support"
+                )
+                raise KeyRejected(
+                    f"{step}: ssh-keygen exited with status {process.returncode}; {reason}.",
+                    invalid_format=invalid_format,
+                )
+            if worker.is_alive():
+                raise ImportFailure(
+                    f"{step}: the in-memory FIFO transfer did not finish."
+                )
+            if failures:
+                raise ImportFailure(
+                    f"{step}: the in-memory FIFO transfer failed. {failures[0]}"
+                )
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+            stop.set()
+            if worker.ident is not None:
+                worker.join(timeout=1)
+        return bytes(received) if rewrite else stdout
+
+
+@error_step("Preparing the local encrypted backup")
+def prepare_key(keygen, key, *, before_new_passphrase=None):
+    display_path = repr(str(key))
+    try:
+        key = key.expanduser()
+        display_path = repr(str(key))
+        key = key.resolve()
+        info = key.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ImportFailure(
+                f"Reading input {display_path}: not a regular file; supply a private-key file, not a directory or pipe."
+            )
+        if info.st_size > 65536:
+            raise ImportFailure(
+                f"Reading input {display_path}: the private key exceeds the 64 KiB limit."
+            )
+        if info.st_uid == os.getuid() and info.st_mode & 0o077:
+            raise ImportFailure(
+                f"Reading input {display_path}: the private key is accessible to group or other users; use mode 0600."
+            )
+        with key.open("rb") as source:
+            contents = source.read(65537)
+    except FileNotFoundError:
+        raise ImportFailure(
+            f"Reading input {display_path}: the private-key file does not exist; check the KEY path. Relative paths use the current working directory."
+        ) from None
+    except NotADirectoryError:
+        raise ImportFailure(
+            f"Reading input {display_path}: a path component is not a directory; check the KEY path."
+        ) from None
+    except PermissionError:
+        raise ImportFailure(
+            f"Reading input {display_path}: permission denied; check read access to the private key and search access to its parent directories."
+        ) from None
+    if not contents:
+        raise ImportFailure(
+            f"Reading input {display_path}: the private-key file is empty."
+        )
+    if len(contents) > 65536:
+        raise ImportFailure("The existing private key exceeds the supported size.")
+    try:
+        original = keygen_in_memory(
+            keygen,
+            contents,
+            ["-y", "-P", ""],
+            reads=2,
+            step="Inspecting input encryption",
+        )
+    except KeyRejected as error:
+        if error.invalid_format:
+            raise
+        encrypted = True
+        passphrase = secret_prompt("Existing key passphrase: ")
+        original = keygen_in_memory(
+            keygen,
+            contents,
+            ["-y"],
+            passphrase=passphrase,
+            reads=2,
+            step="Unlocking the input private key",
+        )
+    else:
+        encrypted = False
+        passphrase = ""
+    public, algorithm, fingerprint = public_identity(original)
+    if not encrypted:
+        if before_new_passphrase is not None:
+            before_new_passphrase(algorithm, fingerprint)
+        passphrase = secret_prompt(
+            "Passphrase to protect the backup and restored copies: "
+        )
+        if not passphrase or passphrase != secret_prompt("Confirm passphrase: "):
+            raise ImportFailure("A matching, nonempty backup passphrase is required.")
+        contents = keygen_in_memory(
+            keygen,
+            contents,
+            ["-p", "-P", ""],
+            passphrase=passphrase + "\n" + passphrase,
+            rewrite=True,
+            step="Encrypting the backup",
+        )
+    try:
+        keygen_in_memory(
+            keygen,
+            contents,
+            ["-y", "-P", ""],
+            reads=2,
+            step="Checking backup encryption",
+        )
+    except KeyRejected as error:
+        if error.invalid_format:
+            raise
+    else:
+        raise ImportFailure("OpenSSH did not encrypt the backup.")
+    check = keygen_in_memory(
+        keygen,
+        contents,
+        ["-y"],
+        passphrase=passphrase,
+        reads=2,
+        step="Verifying backup identity",
+    )
+    if public_identity(check)[0] != public:
+        raise ImportFailure("The backup does not match the original identity.")
+    return contents, passphrase, public.decode("ascii"), algorithm, fingerprint
+
+
+def item_title(host, algorithm):
+    return f"ssh-key - {host} - {algorithm}"
+
+
+def identity_tags(host, user, algorithm, fingerprint):
+    index = fingerprint.removeprefix("SHA256:").replace("+", "-").replace("/", "_")
+    return [
+        "dotfiles",
+        "ssh",
+        f"ssh/host/{host}",
+        f"ssh/user/{user}",
+        f"ssh/type/{algorithm}",
+        f"ssh/fingerprint/{index}",
+    ]
+
+
+@error_step("Calling the 1Password CLI")
+def op_output(op, arguments, account, *, contents=None):
+    operation = OP_OPERATIONS.get(tuple(arguments[:2]), "command")
+    command = [op, *(["--account", account] if account else []), *arguments]
+    options = (
+        {"input": contents} if contents is not None else {"stdin": subprocess.DEVNULL}
+    )
+    environment = os.environ.copy()
+    environment.pop("OP_DEBUG", None)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, timeout=120, env=environment, **options
+        )
+    except subprocess.TimeoutExpired:
+        raise ImportFailure(
+            f"1Password {operation} timed out after 120 seconds; check the desktop-app connection, sign-in, and network access."
+        ) from None
+    except FileNotFoundError:
+        raise ImportFailure(
+            f"1Password {operation}: op could not be launched; the executable or its interpreter is missing. Check PATH."
+        ) from None
+    except OSError as error:
+        code = errno.errorcode.get(error.errno, "unknown")
+        raise ImportFailure(
+            f"1Password {operation}: op could not be launched (OS error {code}); check execute permissions and OS compatibility."
+        ) from None
+    if result.returncode:
+        status = (
+            f"was terminated by signal {-result.returncode}"
+            if result.returncode < 0
+            else f"failed with exit status {result.returncode}"
+        )
+        raise ImportFailure(
+            f"1Password {operation} {status}; check your sign-in, account selector, desktop-app connection, and vault permissions."
+        )
+    return result.stdout
+
+
+def op_response(op, arguments, account, *, contents=None, expected=dict):
+    operation = OP_OPERATIONS.get(tuple(arguments[:2]), "command")
+    output = op_output(op, arguments, account, contents=contents)
+    try:
+        response = json.loads(output)
+    except (ValueError, UnicodeError):
+        raise ImportFailure(
+            f"1Password {operation} returned malformed JSON; check the CLI version and connection."
+        ) from None
+    if not isinstance(response, expected):
+        raise ImportFailure(
+            f"1Password {operation} returned an unexpected JSON structure; check the CLI version."
+        )
+    return response
+
+
+def response_id(response, operation):
+    value = response.get("id") if isinstance(response, dict) else None
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9]{26}", value):
+        raise ImportFailure(
+            f"1Password {operation} returned a missing or invalid ID; check the CLI version and inspect the vault."
+        )
+    return value
+
+
+def response_fields(response, operation):
+    fields = response.get("fields")
+    if not isinstance(fields, list) or any(
+        not isinstance(field, dict)
+        or not isinstance(field.get("id"), str)
+        or not field["id"]
+        for field in fields
+    ):
+        raise ImportFailure(
+            f"1Password {operation} returned missing or malformed fields; inspect the item before importing again."
+        )
+    indexed = {field["id"]: field for field in fields}
+    if len(indexed) != len(fields):
+        raise ImportFailure(
+            f"1Password {operation} returned duplicate field IDs; inspect the item before importing again."
+        )
+    return indexed
+
+
+@error_step("Checking the 1Password vault for backup conflicts")
+def find_backup_target(op, identity, fingerprint, vault, account, *, force):
+    vault_id = response_id(
+        op_response(op, ["vault", "get", vault, "--format=json"], account),
+        "vault lookup",
+    )
+    items = op_response(
+        op,
+        [
+            "item",
+            "list",
+            "--vault",
+            vault_id,
+            "--categories",
+            "Secure Note",
+            "--format=json",
+        ],
+        account,
+        expected=list,
+    )
+    target_id = None
+    for item in items:
+        existing_id = response_id(item, "item listing")
+        existing = op_response(
+            op,
+            ["item", "get", existing_id, "--vault", vault_id, "--format=json"],
+            account,
+        )
+        existing_values = {
+            name: field.get("value", "")
+            for name, field in response_fields(existing, "duplicate check").items()
+        }
+        if all(existing_values.get(name) == value for name, value in identity.items()):
+            if not force:
+                raise ImportFailure(
+                    "This user and host already have a backup of this key type.\n"
+                    f"1Password item ID: {existing_id}\n"
+                    "Use --force to update the existing backup."
+                )
+            if target_id is not None:
+                raise ImportFailure(
+                    "Multiple backups match this host, user, and key type. Resolve them in 1Password before retrying."
+                )
+            target_id = existing_id
+        elif existing_values.get("fingerprint") == fingerprint:
+            existing_host = existing_values.get("hostname")
+            hint = (
+                "The 'hostname' field inside the Secure Note uses the full name.\n"
+                "If this is the same machine, edit that field to use the short name.\n"
+                "Then retry with --force. The importer will update the item title."
+                if existing_values.get("username") == identity["username"]
+                and existing_values.get("algorithm") == identity["algorithm"]
+                and isinstance(existing_host, str)
+                and existing_host.startswith(identity["hostname"] + ".")
+                else "Verify the saved hostname and username in 1Password before retrying."
+            )
+            raise ImportFailure(
+                "This key is already assigned to a different host or user.\n"
+                f"1Password item ID: {existing_id}\n\n"
+                f"{hint}"
+            )
+    return vault_id, target_id
+
+
+@error_step("Checking or saving the 1Password backup")
+def upload_key(
+    op,
+    key,
+    passphrase,
+    public,
+    algorithm,
+    fingerprint,
+    host,
+    user,
+    vault,
+    account,
+    *,
+    force=False,
+    checked_destination=None,
+    progress=None,
+):
+    if progress is None:
+        progress = SaveProgress()
+    identity = {"hostname": host, "username": user, "algorithm": algorithm}
+    vault_id, target_id = find_backup_target(
+        op, identity, fingerprint, vault, account, force=force
+    )
+    if checked_destination is not None and checked_destination != (vault_id, target_id):
+        raise ImportFailure(
+            "The backup destination changed after the first check. Retry to review the current destination."
+        )
+    title = item_title(host, algorithm)
+    tags = identity_tags(host, user, algorithm, fingerprint)
+    values = {
+        "schema_version": "1",
+        **identity,
+        "created_by": SCRIPT_NAME,
+        "private_key": key.decode("ascii"),
+        "passphrase": passphrase,
+        "public_key": public,
+        "fingerprint": fingerprint,
+    }
+    item = {
+        "title": title,
+        "category": "SECURE_NOTE",
+        "tags": tags,
+        "fields": [
+            {
+                "id": name,
+                "label": name,
+                "value": value,
+                "type": "CONCEALED"
+                if name in ("private_key", "passphrase")
+                else "STRING",
+            }
+            for name, value in values.items()
+        ],
+    }
+    if target_id is None:
+        arguments = ["item", "create", "-"]
+        operation = "item creation"
+        action = "created"
+        template = item
+        retry = "Inspect the vault before retrying."
+    else:
+        target = op_response(
+            op,
+            [
+                "item",
+                "get",
+                target_id,
+                "--vault",
+                vault_id,
+                "--format=json",
+                "--reveal",
+            ],
+            account,
+        )
+        target_fields = response_fields(target, "update lookup")
+        if (
+            response_id(target, "update lookup") != target_id
+            or target.get("category") != item["category"]
+            or any(
+                target_fields.get(name, {}).get("value") != value
+                for name, value in identity.items()
+            )
+        ):
+            raise ImportFailure(
+                "The matching backup changed during lookup. Retry the import."
+            )
+        if target.get("files") or any(
+            field.get("type") in ("FILE", "PASSKEY") for field in target_fields.values()
+        ):
+            raise ImportFailure(
+                "The matching backup contains an attachment or passkey. Edit it in 1Password to preserve that data."
+            )
+        old_fingerprint = target_fields.get("fingerprint", {}).get("value")
+        old_fingerprint_tag = (
+            identity_tags(host, user, algorithm, old_fingerprint)[-1]
+            if isinstance(old_fingerprint, str)
+            else None
+        )
+        tags = list(
+            dict.fromkeys(
+                [
+                    *tags,
+                    *(
+                        tag
+                        for tag in target.get("tags") or []
+                        if tag != old_fingerprint_tag
+                    ),
+                ]
+            )
+        )
+        item["tags"] = tags
+        template = {
+            **target,
+            **item,
+            "fields": [
+                *item["fields"],
+                *(field for name, field in target_fields.items() if name not in values),
+            ],
+        }
+        arguments = ["item", "edit", target_id]
+        operation = "item update"
+        action = "updated"
+        retry = f"Inspect item {target_id} before retrying."
+        if checked_destination is None:
+            print(f"Updating matching 1Password item {target_id}.", flush=True)
+    payload = json.dumps(template).encode()
+    try:
+        progress.cancellation_detail = (
+            f"The write was interrupted before 1Password confirmed {operation}. {retry}"
+        )
+        saved = op_response(
+            op,
+            [*arguments, "--vault", vault_id, "--format=json"],
+            account,
+            contents=payload,
+        )
+        item_id = response_id(saved, operation)
+        if target_id is not None and item_id != target_id:
+            raise ImportFailure("1Password returned a different item ID.")
+        progress.cancellation_detail = (
+            f"1Password confirmed item {item_id} was {action}, but verification was interrupted. "
+            "Inspect it before retrying."
+        )
+    except KeyboardInterrupt:
+        raise ImportCancelled(progress.cancellation_detail) from None
+    except Exception as error:
+        raise ImportFailure(
+            f"1Password did not confirm {operation}. {failure_detail(error)} {retry}"
+        ) from None
+    try:
+        stored = op_response(
+            op,
+            [
+                "item",
+                "get",
+                item_id,
+                "--vault",
+                vault_id,
+                "--format=json",
+                "--reveal",
+            ],
+            account,
+        )
+        if response_id(stored, "readback") != item_id:
+            raise ImportFailure("The readback returned a different item ID.")
+        stored_fields = response_fields(stored, "readback")
+        if (
+            stored.get("title") != title
+            or stored.get("category") != item["category"]
+            or set(stored.get("tags") or []) != set(tags)
+        ):
+            raise ImportFailure("The saved title, category, or tags do not match.")
+        for field in item["fields"]:
+            if any(
+                stored_fields.get(field["id"], {}).get(attribute) != field[attribute]
+                for attribute in ("label", "value", "type")
+            ):
+                raise ImportFailure(
+                    f"The saved {field['id']} field is missing or its label, value, or type does not match."
+                )
+        progress.cancellation_detail = (
+            f"1Password item {item_id} was {action} and verified."
+        )
+    except KeyboardInterrupt:
+        raise ImportCancelled(progress.cancellation_detail) from None
+    except Exception as error:
+        raise ImportFailure(
+            f"Item {item_id} was {action}, but verification failed. {failure_detail(error)} Inspect it before retrying."
+        ) from None
+    return item_id
+
+
+def main(argv=None, *, progress=None):
+    parser = ImportArgumentParser(
+        prog=SCRIPT_NAME,
+        description=__doc__,
+        epilog=(
+            "Uses the system's OpenSSH and your existing op CLI authentication. "
+            "Stores an encrypted private key and its passphrase in concealed Secure Note fields. "
+            "Unencrypted input is encrypted in memory for backup. The original file is left unchanged. "
+            "Items are named 'ssh-key - <host> - <algorithm>'."
+        ),
+    )
+    parser.add_argument(
+        "key", type=Path, help="Existing private key file readable by OpenSSH"
+    )
+    parser.add_argument(
+        "--host",
+        help="Host the key belongs to (default: this machine's short hostname)",
+    )
+    parser.add_argument(
+        "--user", help="User the key belongs to (default: current login user)"
+    )
+    parser.add_argument(
+        "--vault",
+        default="dotfiles",
+        help="Destination vault name or ID (default: dotfiles)",
+    )
+    parser.add_argument("--account", help="1Password account selector, if needed")
+    parser.add_argument(
+        "--ssh-keygen",
+        help="Explicit ssh-keygen path (default: system ssh-keygen on PATH)",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Prepare and validate the backup in memory, then discard it without accessing 1Password",
+    )
+    mode.add_argument(
+        "--force",
+        action="store_true",
+        help="Update the existing backup for this host, user, and key type if one exists",
+    )
+    args = parser.parse_args(argv)
+    with error_step("Checking required executables"):
+        op = shutil.which("op")
+        if not op:
+            raise ImportFailure(
+                "The 1Password CLI (op) is required; install it and make sure it is executable on PATH."
+            )
+    with error_step("Resolving host and user defaults"):
+        args.host = (
+            args.host
+            if args.host is not None
+            else socket.gethostname().partition(".")[0]
+        ).strip()
+        args.user = (args.user if args.user is not None else getpass.getuser()).strip()
+    if any(
+        not value.strip() or not value.isprintable()
+        for value in (args.host, args.user, args.vault)
+    ):
+        raise ImportFailure(
+            "Host, user, and vault must be nonempty and contain no control characters."
+        )
+    with error_step("Disabling core dumps before reading secrets"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    keygen = find_openssh(args.ssh_keygen)
+
+    checked_destination = None
+
+    def check_destination(algorithm, fingerprint):
+        nonlocal checked_destination
+        checked_destination = find_backup_target(
+            op,
+            {"hostname": args.host, "username": args.user, "algorithm": algorithm},
+            fingerprint,
+            args.vault,
+            args.account,
+            force=args.force,
+        )
+        _, target_id = checked_destination
+        if target_id is not None:
+            print(
+                f"Matching 1Password item ID: {target_id}\n"
+                "Continuing will update this item. Press Ctrl+C at the prompt to cancel.",
+                flush=True,
+            )
+
+    key, passphrase, public, algorithm, fingerprint = prepare_key(
+        keygen,
+        args.key,
+        before_new_passphrase=None if args.check else check_destination,
+    )
+    title = item_title(args.host, algorithm)
+    if args.check:
+        print(f"Validated {title} for {args.user} (encrypted backup; nothing saved)")
+        print(f"Fingerprint: {fingerprint}")
+        return
+    item_id = upload_key(
+        op,
+        key,
+        passphrase,
+        public,
+        algorithm,
+        fingerprint,
+        args.host,
+        args.user,
+        args.vault,
+        args.account,
+        force=args.force,
+        checked_destination=checked_destination,
+        progress=progress,
+    )
+    print(f"Saved {title}")
+    print(f"User: {args.user}")
+    print(f"Vault: {args.vault}")
+    print(f"Item ID: {item_id}")
+    print(f"Fingerprint: {fingerprint}")
+
+
+def entrypoint(argv=None):
+    progress = SaveProgress()
+    try:
+        main(argv, progress=progress)
+    except ImportCancelled as error:
+        print(f"Import cancelled. {error}", file=sys.stderr)
+        return 130
+    except KeyboardInterrupt:
+        print(f"Import cancelled. {progress.cancellation_detail}", file=sys.stderr)
+        return 130
+    except ImportFailure as error:
+        print(f"Import failed: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(
+            f"Import failed during startup or result reporting: {failure_detail(error)}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(entrypoint())
