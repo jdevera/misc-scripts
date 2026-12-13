@@ -79,6 +79,8 @@ cog.out(res.stdout)
 
 - **rtouch** - Touch a file, creating all parent directories first
 
+- **bw-ssh-key-import** - Back up an existing SSH key in a Bitwarden Secure Note
+
 - **new** - Create new files from templates
 
 - **claude-spend** - Show a sparkline of daily Claude AI spend
